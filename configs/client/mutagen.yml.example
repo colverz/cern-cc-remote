@@ -1,0 +1,91 @@
+# ==============================================================================
+# Mutagen 科研项目双向同步配置模板 (放置于本地项目根目录: mutagen.yml)
+#
+# 前置条件：
+#   1. 本地已按 configs/client/ssh_config.example 配好 `cern-ws` 别名
+#   2. 已建立后台主控隧道: ssh -MNf cern-ws
+#   3. 工作站目标目录已创建（例: ssh cern-ws "mkdir -p ~/synced/my-research"）
+#
+# 常用命令：
+#   - 启动项目同步: mutagen project start
+#   - 查看同步状态: mutagen project list
+#   - 断线重连恢复: ssh -MNf cern-ws && mutagen sync resume --all
+#   - 暂停/销毁同步: mutagen project terminate
+#
+# 【pc-run <-> cern-claude 本地 Runner 算力桥接提示】：
+#   - 推荐直接运行 `cern-claude init` 自动生成本文件，并用 `cern-claude switch` 切换主机；
+#   - 本配置有意保留 `.claude-run/` 目录同步，用于承载工作站 `pc-run` 与本地 PC
+#     `cern-claude up` / `cern-claude runner` 的异步任务队列；
+#   - 下方已忽略 `*.tmp` 临时文件，配合脚本的原子写入可完全避免同步半截 JSON；
+#   - 请在项目 `.gitignore` 中加入 `.claude-run/` 与 `.cern-claude.json`。
+# ==============================================================================
+
+sync:
+  defaults:
+    # two-way-safe: 双向安全同步；若双方同时改同一文件会保留冲突标记而不盲目覆盖
+    mode: "two-way-safe"
+    # 初次启动等待首轮同步完成，确保打开 Claude Code TUI 时工作站已有完整源码
+    flushOnCreate: true
+    ignore:
+      vcs: false
+      paths:
+        # --- 1. 忽略 .git 与本地管理配置：保持远端工作目录纯净，防误改且由本地 PC 统一提交 ---
+        - "/.git"
+        - "/.git/**"
+        - "/mutagen.yml"
+        - "/mutagen.yml.lock"
+        - "/.cern-claude.json"
+
+        # --- 2. 敏感凭据与密钥文件（严禁在多端间无序扩散） ---
+        - ".env"
+        - ".env.*"
+        - "*.pem"
+        - "*.key"
+        - "*keytab*"
+        - "id_ed25519*"
+        - "id_rsa*"
+
+        # --- 3. 大体积物理数据与二进制文件（严禁走跨洲 SSH 同步，请放工作站本地或 EOS） ---
+        - "*.root"
+        - "*.h5"
+        - "*.hdf5"
+        - "*.parquet"
+        - "*.npz"
+        - "*.npy"
+        - "*.bin"
+        - "*.tar"
+        - "*.tar.gz"
+        - "*.zip"
+        - "*.so"
+        - "*.o"
+        - "*.a"
+
+        # --- 4. 语言依赖与构建缓存（两端按各自 OS/架构独立维护） ---
+        - "node_modules"
+        - "node_modules/**"
+        - ".venv"
+        - ".venv/**"
+        - "venv"
+        - "venv/**"
+        - "__pycache__"
+        - "__pycache__/**"
+        - ".pytest_cache"
+        - ".mypy_cache"
+        - "build"
+        - "build/**"
+        - "dist"
+        - "dist/**"
+        - "target"
+        - "target/**"
+
+        # --- 5. 本地临时目录 ---
+        - ".DS_Store"
+        - "Thumbs.db"
+        - "*.swp"
+        - "*.tmp"
+
+  research-project:
+    # 本地 PC 项目路径（支持相对 mutagen.yml 的路径）
+    alpha: "."
+    # 工作站目标路径（使用各自独立 Linux 用户家目录，严禁共享目录）
+    beta: "cern-ws:~/synced/my-research"

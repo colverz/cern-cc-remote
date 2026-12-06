@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cern-claude"
+version = "0.3.0"
+description = "Low-risk remote Claude Code workflow over SSH + Mutagen with local PC whitelist runner & MCP server"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+cern-claude = "cern_claude.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

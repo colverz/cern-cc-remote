@@ -1,0 +1,61 @@
+# ==============================================================================
+# CERN 课题组自有 GPN 工作站客户端 SSH 配置模板 (~/.ssh/config)
+# 适用场景：通过同一条加密隧道同时承载 `tmux` + Claude Code TUI 与 Mutagen 同步
+#
+# 使用前准备：
+#   1. 将 <YOUR_CERN_USER> 替换为本人 CERN 账号（严禁多人共用）
+#   2. 将 <WORKSTATION_HOSTNAME> 替换为工作站在 CERN LanDB 登记的完整主机名
+#      （例如: mygroup-ws01.cern.ch）
+#   3. macOS / Linux / WSL2 请先创建套接字目录：
+#      mkdir -p ~/.ssh/sockets && chmod 700 ~/.ssh/sockets
+#
+# 日常推荐启动顺序（仅需验证一次 2FA）：
+#   Step 1: ssh -MNf cern-ws                  # 建立后台主控复用隧道
+#   Step 2: mutagen project start             # 启动 Mutagen 双向同步（自动复用隧道）
+#   Step 3: ssh cern-ws -t "tmux new -As claude"  # 进入持久化 tmux 操作 Claude TUI
+#
+# 【Windows 用户重要兼容性提醒】：
+#   Windows 10/11 原生自带 OpenSSH 不支持基于 Unix Socket 的 ControlMaster 复用。
+#   - 强烈建议在 WSL2 (Ubuntu) 中运行本配置与 Mutagen，以获得完整的 ControlMaster 体验；
+#   - 若必须使用原生 Windows OpenSSH，请先连接 CERN 官方 eduVPN，并注释掉下方
+#     ProxyJump 及 ControlMaster/ControlPath/ControlPersist 相关行，改用 ssh-agent 托管密钥直连。
+# ==============================================================================
+
+# 1. CERN 官方专用隧道跳板节点（优先于 lxplus，减轻公共集群负载）
+Host cern-tunnel
+    HostName lxtunnel.cern.ch
+    User <YOUR_CERN_USER>
+    GSSAPIAuthentication yes
+    GSSAPIDelegateCredentials yes
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+
+# 备选跳板：仅当 lxtunnel 临时维护不可用时手动替换 ProxyJump
+Host cern-lxplus-backup
+    HostName lxplus.cern.ch
+    User <YOUR_CERN_USER>
+    GSSAPIAuthentication yes
+    GSSAPIDelegateCredentials yes
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+
+# 2. 课题组 CERN GPN 工作站主入口（tmux TUI 与 Mutagen 共用此别名）
+Host cern-ws
+    HostName <WORKSTATION_HOSTNAME>
+    User <YOUR_CERN_USER>
+    ProxyJump cern-tunnel
+    GSSAPIAuthentication yes
+    GSSAPIDelegateCredentials yes
+    # 推荐同时配置个人 Ed25519 私钥，配合 ssh-agent 减少工作站内网层认证提示
+    # IdentityFile ~/.ssh/id_ed25519_cern
+
+    # 连接复用核心参数：支撑 Mutagen 后台重连与多终端并发免重复 2FA
+    ControlMaster auto
+    ControlPath ~/.ssh/sockets/%r@%h-%p
+    ControlPersist 4h
+
+    # 跨洲链路保活与压缩
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+    TCPKeepAlive yes
+    Compression yes

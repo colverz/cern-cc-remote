@@ -1,0 +1,31 @@
+# ==============================================================================
+# 租用普通 Linux 云服务器先行联调 SSH 配置模板 (~/.ssh/config)
+#
+# 用途：在工作站尚未放到 CERN 之前，先租用一台普通海外 Linux 云服务器验证
+#       「Mutagen 同步 + tmux Claude Code TUI + pc-run 调用本地 PC」全套软件链路。
+#
+# 使用前替换：
+#   - <TEST_SERVER_IP>: 租用云服务器的公网 IP 或域名
+#   - <SERVER_USER>:    你在测试服务器上的用户名（例如 ubuntu 或你的名字）
+#
+# 【后续平滑迁移到 CERN 工作站只需改 2 行】：
+#   测通后，只需把本文件中的 HostName 换成 CERN 工作站域名，并加上 `ProxyJump cern-tunnel`
+#   （参考 ssh_config.example），Mutagen 与 pc-run/local-runner.py 一行代码都不用改！
+# ==============================================================================
+
+Host test-ws
+    HostName <TEST_SERVER_IP>
+    User <SERVER_USER>
+    Port 22
+    # 建议用 ssh-copy-id 上传本地 Ed25519 公钥，彻底免密配合 Mutagen 后台重连
+    # IdentityFile ~/.ssh/id_ed25519
+
+    # Windows WSL2 / macOS / Linux 开启连接复用（Windows 原生 OpenSSH 请注释掉以下三行）
+    ControlMaster auto
+    ControlPath ~/.ssh/sockets/%r@%h-%p
+    ControlPersist 4h
+
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+    TCPKeepAlive yes
+    Compression yes

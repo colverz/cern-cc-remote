@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.claude-run/
+.cern-claude.json
+mutagen.yml.lock
+demo-sandbox/
+.DS_Store
+Thumbs.db
