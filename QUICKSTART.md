@@ -1,4 +1,4 @@
-# 快速上手指南（`cern-claude` v0.3.0 整合版）
+# 快速上手指南（`cern-claude` v0.3.1 整合版）
 
 无论是先在**租用的测试服务器**上联调，还是正式接入 **CERN 5–6 人 Linux 最低配置工作站**，只需安装 `cern-claude` 后按下面 4 步即可直接把远端原生官方 Claude Code (`cc`) TUI 展示到本地终端并联动 Mutagen 与本地 PC 算力。
 
@@ -10,8 +10,10 @@
 
 ### 第 1 步：安装 `cern-claude` 与托管 Mutagen（一次性）
 ```bash
-# 在 f:\CERN-claude 仓库根目录执行（零第三方依赖）
-pip install -e . --no-build-isolation --no-deps
+# 方式 A：直接从 GitHub 一键安装（零第三方依赖）
+pip install git+https://github.com/colverz/cern-cc-remote.git
+# 方式 B：本地克隆仓库可编辑安装
+# pip install -e . --no-build-isolation --no-deps
 
 # 一键下载托管版 Mutagen 到 ~/.cern-claude/bin/（国内可加 --proxy http://127.0.0.1:7890）
 cern-claude install-mutagen
@@ -44,8 +46,12 @@ cern-claude doctor
 # 自动建隧道 + 启托管 Mutagen + 后台跑 local-runner + 进入远端 tmux 并自动拉起官方原版 claude TUI
 cern-claude open
 
-# 若希望下次直接续接上一段对话：
+# 若希望下次直接续接上一段对话或透传任意参数给远端 claude：
 cern-claude open --continue
+cern-claude open -- --resume
+
+# 随时查看 Mutagen 状态、远端 tmux 存活情况与最近 Runner 日志：
+cern-claude status
 ```
 > 退出 TUI 或断开终端后，后台 `local-runner` 会自动清理；远端 `tmux` 会话保留现场，下次运行 `cern-claude open` 瞬间无缝接回。需要查看或人工确认本地执行时，也可在一个终端运行 `cern-claude up --confirm`，另一个终端运行 `cern-claude open --no-runner`。
 

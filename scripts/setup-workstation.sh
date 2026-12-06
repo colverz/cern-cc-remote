@@ -97,11 +97,13 @@ mkdir -p /etc/systemd/system/user-.slice.d
 if [[ "${LOW_MEM}" == "true" ]]; then
   REMOTE_HIGH="2500M"
   REMOTE_MAX="4G"
+  REMOTE_SWAP_MAX="256M"
   ONSITE_HIGH="10G"
   ONSITE_MAX="12G"
 else
   REMOTE_HIGH="4G"
   REMOTE_MAX="6G"
+  REMOTE_SWAP_MAX="512M"
   ONSITE_HIGH="20G"
   ONSITE_MAX="24G"
 fi
@@ -112,6 +114,7 @@ CPUWeight=50
 CPUQuota=400%
 MemoryHigh=${REMOTE_HIGH}
 MemoryMax=${REMOTE_MAX}
+MemorySwapMax=${REMOTE_SWAP_MAX}
 IOWeight=50
 TasksMax=1024
 EOF

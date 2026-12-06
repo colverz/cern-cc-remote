@@ -94,7 +94,6 @@ def handle_request(
     allow_all: bool,
     confirm: bool,
     max_timeout: float,
-    max_age: float,
     quiet: bool = False,
 ) -> None:
     req = read_json_safely(req_path)
@@ -104,22 +103,6 @@ def handle_request(
     req_id = str(req.get("id") or req_path.stem)
     res_path = results_dir / f"{req_id}.json"
     req_type = req.get("type", "exec")
-    created_at = float(req.get("created_at", time.time()))
-    age = time.time() - created_at
-
-    if age > max_age:
-        atomic_write_json(
-            res_path,
-            {
-                "id": req_id,
-                "exit_code": 125,
-                "stdout": "",
-                "stderr": f"[local-runner] Request expired (age={age:.1f}s > max_age={max_age:.1f}s).",
-                "duration_sec": 0.0,
-                "truncated": False,
-            },
-        )
-        return
 
     if req_type == "ping":
         atomic_write_json(
@@ -296,14 +279,26 @@ def run_daemon(
 
     python_exe = resolve_python(root, explicit_python)
 
+    # 启动时按本地文件 mtime 清理遗留过期请求，避免跨机器时钟偏差导致新请求被误判过期
     processed: Set[str] = set()
     now = time.time()
     for existing in sorted(requests_dir.glob("*.json")):
-        req = read_json_safely(existing)
-        if req is None:
+        try:
+            mtime = existing.stat().st_mtime
+        except OSError:
             continue
-        if now - float(req.get("created_at", 0.0)) > max_age:
+        if now - mtime > max_age:
             processed.add(existing.stem)
+            try:
+                existing.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for old_res in sorted(results_dir.glob("*.json")):
+        try:
+            if now - old_res.stat().st_mtime > max_age:
+                old_res.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     if not quiet:
         ui.info(f"监听项目目录: {root}")
@@ -330,7 +325,6 @@ def run_daemon(
                     allow_all=allow_all,
                     confirm=confirm,
                     max_timeout=max_timeout,
-                    max_age=max_age,
                     quiet=quiet,
                 )
             if stop_event is not None:

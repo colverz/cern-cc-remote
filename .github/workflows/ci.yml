@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit & E2E tests
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify LF line endings on remote & setup scripts
+        shell: python {0}
+        run: |
+          for path in ("src/cern_claude/remote_cli.py", "scripts/setup-workstation.sh"):
+              data = open(path, "rb").read()
+              assert b"\r" not in data, f"CR found in {path}"
+
+      - name: Validate JSON config templates
+        shell: python {0}
+        run: |
+          import json
+          json.load(open("configs/workstation/claude-settings.example.json", encoding="utf-8"))

@@ -3,6 +3,7 @@
 一套面向 **5–6 人科研课题组** 的极简、零第三方依赖工具与架构方案：**内置自动托管 Mutagen + 一键无缝启动远端官方原版 Claude Code (`cc`) TUI 展示到本地 + 让 Claude 自主决定何时把重活（编译/测试/GPU）交给本地 PC 跑**。
 
 ```text
+pip install git+https://github.com/colverz/cern-cc-remote.git
 cern-claude install-mutagen  ->  cern-claude init  ->  cern-claude deploy --register-mcp  ->  cern-claude open
 ```
 
@@ -29,7 +30,7 @@ flowchart LR
 
 ## 二、 为什么选择「原生远端 TUI + 托管 Mutagen」？
 
-| 维度 | 传统手工拼命令 / 第三方 OAuth 网关 | `cern-claude` v0.3.0 整合方案 |
+| 维度 | 传统手工拼命令 / 第三方 OAuth 网关 | `cern-claude` v0.3.1 整合方案 |
 | :--- | :--- | :--- |
 | **Mutagen 部署** | 需要每人手工去 GitHub 下压缩包、配 `PATH`、放 `mutagen-agents.tar.gz` | 一条 **`cern-claude install-mutagen`**（支持 `--proxy` / `--mirror`）自动托管到 `~/.cern-claude/bin` |
 | **`cc` 体验与风控** | 第三方 OAuth 代理重放极易触发个人订阅封号；手工进 SSH 再敲 `tmux` + `claude` 繁琐 | **`cern-claude open`** 一条命令直达远端原生官方 `cc` TUI（保留 `/plan`、`/compact`、权限确认与全部新特性，零封号代理风控） |
@@ -43,7 +44,7 @@ flowchart LR
 - **快速上手与核心源码**：
   - [QUICKSTART.md](QUICKSTART.md) —— 4 步极速上手与驻场 15 分钟装机指南
   - [pyproject.toml](pyproject.toml) —— 标准 Python 打包配置（零外部依赖，支持 `pip install -e .`）
-  - [src/cern_claude/cli.py](src/cern_claude/cli.py) —— 统一 CLI（`install-mutagen`/`init`/`deploy`/`login`/`open`/`up`/`attach`/`down`/`switch`/`doctor`/`runner`）
+  - [src/cern_claude/cli.py](src/cern_claude/cli.py) —— 统一 CLI（`install-mutagen`/`init`/`deploy`/`login`/`open`/`up`/`attach`/`status`/`down`/`switch`/`doctor`/`runner`）
   - [src/cern_claude/mutagen_mgr.py](src/cern_claude/mutagen_mgr.py) —— 内置托管 Mutagen 下载、安全解压与同步管理
   - [src/cern_claude/cc_client.py](src/cern_claude/cc_client.py) —— 远端持久化 `tmux` 自动拉起原版 `claude` TUI 与 `claude auth login`
   - [src/cern_claude/remote_cli.py](src/cern_claude/remote_cli.py) —— 独立单文件 `pc-run`（CLI + 原生 stdio MCP Server）

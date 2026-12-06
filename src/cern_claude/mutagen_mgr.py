@@ -6,6 +6,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -13,7 +14,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Dict, Optional, Tuple
 
-from cern_claude import ui
+from cern_claude import __version__, ui
 from cern_claude.protocol import is_within_root
 
 
@@ -40,7 +41,7 @@ def detect_platform_asset(
     mirror: Optional[str] = None,
 ) -> Tuple[str, str, str]:
     """返回 (os_tag, asset_filename, download_url)。"""
-    plat = (sys_platform or os.sys.platform).lower()
+    plat = (sys_platform or sys.platform).lower()
     arch_raw = (machine or platform.machine()).lower()
 
     if plat.startswith("win"):
@@ -79,7 +80,7 @@ def detect_platform_asset(
 
 
 def _managed_binary_name(sys_platform: Optional[str] = None) -> str:
-    plat = (sys_platform or os.sys.platform).lower()
+    plat = (sys_platform or sys.platform).lower()
     return "mutagen.exe" if plat.startswith("win") else "mutagen"
 
 
@@ -182,7 +183,7 @@ def install_mutagen(
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(url, headers={"User-Agent": "cern-claude/0.3.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": f"cern-claude/{__version__}"})
 
         with tempfile.TemporaryDirectory(prefix="cern-mutagen-dl-") as tmpdir:
             tmp_archive = Path(tmpdir) / asset_name
@@ -227,9 +228,9 @@ def ensure_mutagen_sync(mutagen_bin: str, root: Path, host: str, remote_dir: str
         errors="replace",
     )
     if listed.returncode == 0:
-        ui.step("SYNC", "检测到已有 Mutagen 会话，正在恢复同步...")
+        ui.step("SYNC", "检测到已有 Mutagen 项目会话，正在恢复同步...")
         res = subprocess.run(
-            [mutagen_bin, "sync", "resume", "--all"],
+            [mutagen_bin, "project", "resume"],
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -248,6 +249,20 @@ def ensure_mutagen_sync(mutagen_bin: str, root: Path, host: str, remote_dir: str
 
     ui.fail("Mutagen 启动失败，请执行 `mutagen project list` 查看详情。")
     return False
+
+
+def get_mutagen_project_status(mutagen_bin: str, root: Path) -> Tuple[bool, str]:
+    """查询当前项目 Mutagen 同步会话状态，不影响其他项目。"""
+    res = subprocess.run(
+        [mutagen_bin, "project", "list"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    output = (res.stdout or res.stderr or "").strip()
+    return res.returncode == 0, output
 
 
 def stop_mutagen_sync(mutagen_bin: str, root: Path, terminate: bool = False) -> bool:

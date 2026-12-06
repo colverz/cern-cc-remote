@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+VERSION = "0.3.1"
 DEFAULT_TIMEOUT_SEC = 300.0
 POLL_INTERVAL_SEC = 0.15
 
@@ -400,7 +401,7 @@ def run_mcp_mode(explicit_root: Optional[Path]) -> int:
                     "result": {
                         "protocolVersion": proto_ver,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "pc-run", "version": "0.2.0"},
+                        "serverInfo": {"name": "pc-run", "version": VERSION},
                     },
                 }
             )

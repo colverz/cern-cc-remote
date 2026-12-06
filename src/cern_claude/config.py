@@ -190,7 +190,10 @@ def scaffold_project(
         mutagen_written = True
 
     claude_path = upsert_claude_md(root)
-    gi_path = ensure_gitignore_entries(root, [".claude-run/", ".cern-claude.json", "mutagen.yml.lock"])
+    gi_path = ensure_gitignore_entries(
+        root,
+        [".claude-run/", ".cern-claude.json", "mutagen.yml", "mutagen.yml.lock"],
+    )
 
     req_dir, res_dir = queue_paths(root)
     req_dir.mkdir(parents=True, exist_ok=True)

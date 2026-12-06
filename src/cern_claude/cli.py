@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-import threading
+import time
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -27,6 +27,7 @@ from cern_claude.mutagen_mgr import (
     MANAGED_BIN_DIR,
     ensure_mutagen_sync,
     find_mutagen,
+    get_mutagen_project_status,
     install_mutagen,
     quote_remote_path,
     stop_mutagen_sync,
@@ -105,38 +106,56 @@ def _run_with_background_runner(
 ) -> int:
     queue_paths(root)
     log_path = root / ".claude-run" / "runner.log"
-    stop_event = threading.Event()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _bg_runner() -> None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "w", encoding="utf-8", buffering=1) as lf:
-            old_out, old_err = sys.stdout, sys.stderr
-            sys.stdout = lf
-            sys.stderr = lf
-            try:
-                run_daemon(
-                    root=root,
-                    poll=poll,
-                    extra_allow=extra_allow,
-                    allow_all=allow_all,
-                    explicit_python=explicit_python,
-                    confirm=False,
-                    max_timeout=max_timeout,
-                    stop_event=stop_event,
-                    quiet=False,
-                )
-            finally:
-                sys.stdout, sys.stderr = old_out, old_err
+    cmd = [
+        sys.executable,
+        "-m",
+        "cern_claude",
+        "runner",
+        "--root",
+        str(root),
+        "--poll",
+        str(poll),
+        "--timeout",
+        str(max_timeout),
+    ]
+    for item in extra_allow:
+        if item.strip():
+            cmd.extend(["--allow", item.strip()])
+    if allow_all:
+        cmd.append("--allow-all")
+    if explicit_python:
+        cmd.extend(["--python", explicit_python])
 
-    t = threading.Thread(target=_bg_runner, daemon=True)
-    t.start()
-    ui.info(f"后台 local-runner 已启动 (日志: {log_path})")
-    try:
-        return foreground_fn()
-    finally:
-        stop_event.set()
-        t.join(timeout=2.0)
-        ui.info("后台 local-runner 已随会话退出停止。")
+    src_root = str(Path(__file__).resolve().parents[1])
+    child_env = dict(os.environ)
+    existing_pp = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    child_env["PYTHONUNBUFFERED"] = "1"
+    child_env["NO_COLOR"] = "1"
+
+    with open(log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=child_env,
+        )
+        time.sleep(0.2)
+        ui.info(f"后台 local-runner 子进程已启动 (PID={proc.pid}, 日志: {log_path})")
+        try:
+            return foreground_fn()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            ui.info("后台 local-runner 已随会话退出停止。")
 
 
 def cmd_install_mutagen(args: argparse.Namespace) -> int:
@@ -282,12 +301,17 @@ def cmd_open(args: argparse.Namespace) -> int:
         if not mbin or not ensure_mutagen_sync(mbin, root, host, remote_dir):
             return 1
 
+    extra_claude = list(args.claude_args or [])
+    if extra_claude and extra_claude[0] == "--":
+        extra_claude = extra_claude[1:]
+
     def _launch_cc() -> int:
         return open_native_cc(
             host=host,
             remote_dir=remote_dir,
             project_name=project_name,
             continue_last=args.continue_last,
+            extra_claude_args=extra_claude,
         )
 
     if args.no_runner:
@@ -375,12 +399,58 @@ def cmd_down(args: argparse.Namespace) -> int:
     else:
         ui.info("未检测到 Mutagen，跳过同步停止。")
 
-    if shutil.which("ssh"):
+    if os.name == "nt":
+        ui.info(f"原生 Windows OpenSSH 无 ControlMaster 进程需关闭 ({host})")
+    elif shutil.which("ssh"):
         res_ssh = _run(["ssh", "-O", "exit", host], capture=True)
         if res_ssh.returncode == 0:
             ui.ok(f"已关闭 SSH ControlMaster ({host})")
         else:
             ui.info(f"SSH ControlMaster 未运行 ({host})")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = find_project_root(Path.cwd(), Path(args.root) if args.root else None)
+    project_name, host, remote_dir = _resolve_host_and_dir(root, args.host, None)
+    session = f"claude-{sanitize_session_name(project_name)}"
+
+    ui.banner("cern-claude status", f"项目={project_name} | 目标={host}:{remote_dir}")
+    rows: List[Tuple[str, str, str]] = []
+
+    cfg = load_project_config(root)
+    rows.append(("project:config", "OK" if cfg else "WARN", CONFIG_FILENAME if cfg else "未初始化 (cern-claude init)"))
+
+    mbin, msrc = find_mutagen()
+    if not mbin:
+        rows.append(("local:mutagen", "WARN", "未安装 (cern-claude install-mutagen)"))
+    else:
+        ok_m, m_out = get_mutagen_project_status(mbin, root)
+        summary = m_out.splitlines()[0] if m_out else ("运行中" if ok_m else "无活跃同步会话")
+        rows.append((f"mutagen ({msrc})", "OK" if ok_m else "WARN", summary[:72]))
+
+    if shutil.which("ssh"):
+        q_sess = shlex.quote(session)
+        r = _run(
+            ["ssh", "-o", "ConnectTimeout=6", host, f"tmux has-session -t {q_sess} 2>/dev/null && echo ACTIVE || echo INACTIVE"],
+            capture=True,
+        )
+        if r.returncode != 0:
+            rows.append((f"remote:tmux ({session})", "FAIL", r.stderr.strip() or "SSH 不可达"))
+        else:
+            state = r.stdout.strip()
+            rows.append((f"remote:tmux ({session})", "OK" if state == "ACTIVE" else "INFO", state))
+
+    ui.print_table(["组件", "状态", "详情"], rows)
+
+    log_path = root / ".claude-run" / "runner.log"
+    if log_path.is_file():
+        lines = [ln for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if lines:
+            print()
+            ui.info(f"最近 local-runner 日志 ({log_path}):")
+            for ln in lines[-5:]:
+                print(f"  {ln}")
     return 0
 
 
@@ -526,6 +596,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--no-ssh-master", action="store_true", help="跳过建立 SSH ControlMaster")
     p_open.add_argument("--no-mutagen", action="store_true", help="跳过自动启动 Mutagen")
     p_open.add_argument("--no-runner", action="store_true", help="不启动后台 local-runner (例如已在另一终端开了 --confirm)")
+    p_open.add_argument("claude_args", nargs=argparse.REMAINDER, help="可选在 `--` 后透传额外参数给远端 claude (如 `-- --model ...`)")
     p_open.set_defaults(func=cmd_open)
 
     p_up = sub.add_parser("up", help="一条命令建立隧道 + 启动 Mutagen + 运行本地白名单 Runner")
@@ -566,6 +637,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--root", default=None, help="项目根目录")
     p_doc.add_argument("--local-only", action="store_true", help="仅检查本机工具与脚手架，不连远端")
     p_doc.set_defaults(func=cmd_doctor)
+
+    p_st = sub.add_parser("status", help="查看当前项目 Mutagen 同步、远端 tmux 与最近 Runner 日志")
+    p_st.add_argument("--host", default=None, help="SSH 主机别名")
+    p_st.add_argument("--root", default=None, help="项目根目录")
+    p_st.set_defaults(func=cmd_status)
 
     p_run = sub.add_parser("runner", help="仅启动本地 PC 白名单执行守护进程")
     p_run.add_argument("--root", default=None, help="项目根目录")

@@ -22,7 +22,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from cern_claude import cli  # noqa: E402
+from cern_claude import __version__, cli  # noqa: E402
 from cern_claude.cc_client import build_open_tmux_command  # noqa: E402
 from cern_claude.config import load_project_config, scaffold_project, switch_host  # noqa: E402
 from cern_claude.mutagen_mgr import (  # noqa: E402
@@ -31,6 +31,7 @@ from cern_claude.mutagen_mgr import (  # noqa: E402
     install_mutagen,
     quote_remote_path,
 )
+from cern_claude.protocol import atomic_write_json, queue_paths, read_json_safely  # noqa: E402
 from cern_claude.runner import run_daemon  # noqa: E402
 
 
@@ -63,6 +64,8 @@ class TestScaffoldingAndSwitch(unittest.TestCase):
             gi_lines = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
             self.assertEqual(gi_lines.count(".claude-run/"), 1)
             self.assertEqual(gi_lines.count(".cern-claude.json"), 1)
+            self.assertEqual(gi_lines.count("mutagen.yml"), 1)
+            self.assertEqual(gi_lines.count("mutagen.yml.lock"), 1)
 
             mutagen_text = (root / "mutagen.yml").read_text(encoding="utf-8")
             self.assertIn('beta: "test-ws:~/synced/my_physics_proj"', mutagen_text)
@@ -230,6 +233,7 @@ class TestMcpProtocolE2E(unittest.TestCase):
             }
         )
         self.assertEqual(init_res["result"]["serverInfo"]["name"], "pc-run")
+        self.assertEqual(init_res["result"]["serverInfo"]["version"], __version__)
 
         # Notification (no id) must not produce a response line
         self._rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
@@ -369,6 +373,55 @@ class TestNativeCcOpenCommand(unittest.TestCase):
         self.assertIn("tmux new-session -s claude-proj", cmd)
         self.assertIn("$HOME/.local/bin", cmd)
         self.assertIn("claude --continue", cmd)
+
+    def test_cli_open_extra_args_and_status_parser(self) -> None:
+        parser = cli.build_parser()
+        ns_open = parser.parse_args(["open", "--host", "cern-ws", "--", "--model", "sonnet"])
+        self.assertEqual(ns_open.host, "cern-ws")
+        self.assertEqual(ns_open.claude_args, ["--", "--model", "sonnet"])
+
+        ns_status = parser.parse_args(["status", "--host", "cern-ws"])
+        self.assertEqual(ns_status.host, "cern-ws")
+        self.assertEqual(ns_status.command, "status")
+
+    def test_runner_tolerates_remote_clock_skew(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cern-skew-") as tmpdir:
+            root = Path(tmpdir).resolve()
+            req_dir, res_dir = queue_paths(root)
+            stop_evt = threading.Event()
+            t = threading.Thread(
+                target=run_daemon,
+                kwargs={"root": root, "poll": 0.05, "stop_event": stop_evt, "quiet": True},
+                daemon=True,
+            )
+            t.start()
+            try:
+                time.sleep(0.2)
+                req_id = "skew-test-001"
+                atomic_write_json(
+                    req_dir / f"{req_id}.json",
+                    {
+                        "id": req_id,
+                        "type": "exec",
+                        "argv": ["python", "-c", "print('SKEW_OK')"],
+                        "cwd": ".",
+                        "timeout_sec": 10,
+                        "created_at": time.time() - 3600.0,
+                    },
+                )
+                deadline = time.monotonic() + 5.0
+                res = None
+                while time.monotonic() < deadline:
+                    res = read_json_safely(res_dir / f"{req_id}.json")
+                    if res is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(res, "Runner did not respond to skewed-clock request")
+                self.assertEqual(res["exit_code"], 0)
+                self.assertIn("SKEW_OK", res["stdout"])
+            finally:
+                stop_evt.set()
+                t.join(timeout=3.0)
 
 
 if __name__ == "__main__":
