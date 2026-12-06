@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
 """
-工作站端独立单文件工具: pc-run (CLI + 原生 stdio MCP Server)
+工作站端独立单文件工具: pc-run (CLI + 原生 stdio MCP Server + SSH Socket Bridge)
 
 设计约束:
   - 100% 独立、仅依赖 Python 3 标准库，严禁 import cern_claude.*，
-    以便 `cern-claude deploy` 直接 scp 到远端 ~/.local/bin/pc-run 运行。
+    以便 `cern-claude setup` / `deploy` 直接 scp 到远端 ~/.local/bin/pc-run 运行。
   - CLI 模式:
       pc-run --ping
       pc-run pytest tests/test_fit.py -v --tb=short
   - 原生 MCP Server 模式 (供 Claude Code 直接调用结构化工具 run_on_pc / ping_pc):
       pc-run --mcp [--root <项目目录>]
+  - SSH Stdio <-> Unix Socket Bridge 模式 (由本地 PC 通过 ssh 长连接拉起):
+      pc-run --bridge [--root <项目目录>]
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import queue
+import socket
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 DEFAULT_TIMEOUT_SEC = 300.0
 POLL_INTERVAL_SEC = 0.15
 
@@ -33,21 +39,29 @@ def print_usage() -> None:
         "用法:\n"
         "  pc-run [--ping] [--timeout <秒>] [--root <目录>] [--] <命令> [参数...]\n"
         "  pc-run --mcp [--root <目录>]\n"
+        "  pc-run --bridge [--root <目录>]\n"
         "\n"
         "选项:\n"
         "  --ping             测试与本地 PC local-runner 的连通性与往返延迟\n"
         "  --mcp              以标准 stdio JSON-RPC 2.0 MCP Server 模式运行\n"
+        "  --bridge           以 SSH Stdio <-> 0600 Unix Socket 桥接模式运行\n"
         "  --timeout <秒>     等待本地 PC 执行完成的最大秒数 (默认: 300)\n"
         "  --root <目录>      显式指定同步项目根目录 (默认向上查找)\n"
+        "  -V, --version      显示 pc-run 版本号\n"
         "  -h, --help         显示本帮助信息\n",
         file=sys.stderr,
     )
 
 
-def parse_args(argv: List[str]) -> Tuple[bool, bool, float, Optional[Path], List[str]]:
-    """仅解析前导属于 pc-run 自身的选项，将目标命令与所有参数原样透传。"""
+def parse_args(argv: List[str]) -> Tuple[str, float, Optional[Path], List[str]]:
+    """仅解析前导属于 pc-run 自身的选项，将目标命令与所有参数原样透传。
+
+    返回 `(mode, timeout, explicit_root, cmd_argv)`，其中 `mode` 为
+    `"ping"` / `"mcp"` / `"bridge"` / `"exec"` 之一。
+    """
     ping = False
     mcp = False
+    bridge = False
     timeout = DEFAULT_TIMEOUT_SEC
     explicit_root: Optional[Path] = None
 
@@ -61,12 +75,19 @@ def parse_args(argv: List[str]) -> Tuple[bool, bool, float, Optional[Path], List
         if tok in ("-h", "--help"):
             print_usage()
             sys.exit(0)
+        if tok in ("-V", "--version"):
+            print(f"pc-run {VERSION}")
+            sys.exit(0)
         if tok == "--ping":
             ping = True
             i += 1
             continue
         if tok == "--mcp":
             mcp = True
+            i += 1
+            continue
+        if tok == "--bridge":
+            bridge = True
             i += 1
             continue
         if tok == "--timeout":
@@ -91,12 +112,24 @@ def parse_args(argv: List[str]) -> Tuple[bool, bool, float, Optional[Path], List
             continue
         break
 
+    if sum((int(ping), int(mcp), int(bridge))) > 1:
+        raise ValueError("--ping、--mcp 与 --bridge 不能同时使用")
+
     cmd_argv = argv[i:]
-    if not ping and not mcp and not cmd_argv:
+    if bridge:
+        mode = "bridge"
+    elif mcp:
+        mode = "mcp"
+    elif ping:
+        mode = "ping"
+    else:
+        mode = "exec"
+
+    if mode == "exec" and not cmd_argv:
         raise ValueError("缺少要执行的命令。示例: pc-run pytest tests/ 或 pc-run --ping")
     if timeout <= 0:
         raise ValueError("--timeout 必须大于 0")
-    return ping, mcp, timeout, explicit_root, cmd_argv
+    return mode, timeout, explicit_root, cmd_argv
 
 
 def find_project_root(start_dir: Path, explicit_root: Optional[Path]) -> Path:
@@ -132,6 +165,68 @@ def read_result_safely(res_path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def bridge_socket_path(root: Path) -> Path:
+    """返回当前项目根目录对应的本地 Unix Domain Socket 路径 (~/.cache/cern-claude/bridge-<hash>.sock)。"""
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:12]
+    return Path.home() / ".cache" / "cern-claude" / f"bridge-{digest}.sock"
+
+
+def _recv_line_from_socket(conn: socket.socket, max_bytes: int = 8 * 1024 * 1024) -> Optional[str]:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl != -1:
+            chunks.append(chunk[:nl])
+            return b"".join(chunks).decode("utf-8", errors="replace")
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("Socket line exceeds max length")
+    if not chunks:
+        return None
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _dispatch_via_bridge(
+    sock_path: Path,
+    payload: Dict[str, Any],
+    timeout: float,
+) -> Optional[Dict[str, Any]]:
+    """优先通过本机 0600 Unix Socket -> SSH 长连接直达本地 PC；失败返回 None 触发文件队列回退。"""
+    if not hasattr(socket, "AF_UNIX") or not sock_path.exists():
+        return None
+
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        return None
+
+    try:
+        sock.settimeout(max(5.0, float(timeout) + 15.0))
+        sock.connect(str(sock_path))
+        raw = json.dumps(payload, ensure_ascii=False) + "\n"
+        sock.sendall(raw.encode("utf-8"))
+        line = _recv_line_from_socket(sock)
+        if not line:
+            return None
+        data = json.loads(line)
+        if isinstance(data, dict):
+            data.setdefault("_transport", "ssh-bridge")
+            return data
+        return None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def dispatch_request(
     root: Path,
     req_type: str,
@@ -140,10 +235,6 @@ def dispatch_request(
     timeout: float,
 ) -> Tuple[Optional[Dict[str, Any]], float]:
     req_id = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-    queue_dir = root / ".claude-run"
-    req_path = queue_dir / "requests" / f"{req_id}.json"
-    res_path = queue_dir / "results" / f"{req_id}.json"
-
     payload = {
         "id": req_id,
         "type": req_type,
@@ -154,6 +245,17 @@ def dispatch_request(
     }
 
     t0 = time.monotonic()
+
+    # 1. 快速路径: 通过出站 SSH Socket Bridge (< 200ms)
+    bridge_res = _dispatch_via_bridge(bridge_socket_path(root), payload, timeout)
+    if bridge_res is not None:
+        return bridge_res, time.monotonic() - t0
+
+    # 2. 兼容回退: 通过 .claude-run/ 文件队列 (Mutagen 同步)
+    queue_dir = root / ".claude-run"
+    req_path = queue_dir / "requests" / f"{req_id}.json"
+    res_path = queue_dir / "results" / f"{req_id}.json"
+
     atomic_write_json(req_path, payload)
 
     deadline = t0 + timeout
@@ -178,6 +280,7 @@ def dispatch_request(
             p.unlink(missing_ok=True)
         except OSError:
             pass
+    result.setdefault("_transport", "file-queue")
     return result, elapsed
 
 
@@ -185,8 +288,8 @@ def _timeout_message(timeout: float) -> str:
     return (
         f"[pc-run] 等待本地 PC 响应超时 ({timeout:.0f}s)。\n"
         f"请确认:\n"
-        f"  1. 本地 PC 已运行 `cern-claude up` 或 `cern-claude runner`\n"
-        f"  2. Mutagen 同步处于正常状态: `mutagen sync list`"
+        f"  1. 本地 PC 已运行 `cern-claude open` 或 `cern-claude runner`\n"
+        f"  2. SSH Bridge 或 Mutagen 同步处于正常状态: `cern-claude status`"
     )
 
 
@@ -217,8 +320,10 @@ def run_cli_mode(
 
     if ping:
         info = result.get("info", {})
+        transport = result.get("_transport", "unknown")
         print(
             f"PONG from local-runner ({elapsed * 1000:.0f} ms) | "
+            f"Transport={transport} | "
             f"OS={info.get('os', 'unknown')} | "
             f"Python={info.get('python', 'unknown')} | "
             f"Allowlist={','.join(info.get('allowlist', []))}"
@@ -420,6 +525,159 @@ def run_mcp_mode(explicit_root: Optional[Path]) -> int:
     return 0
 
 
+def run_bridge_mode(explicit_root: Optional[Path]) -> int:
+    """工作站侧常驻桥接模式:
+    监听私有 0600 Unix Domain Socket，将单行 JSON 请求转发到 stdout（由本地 PC SSH 拉起），
+    再将 stdin 收到的本地 PC 执行结果原样写回 Socket。
+    """
+    if not hasattr(socket, "AF_UNIX"):
+        print("[pc-run] 错误: 当前平台不支持 AF_UNIX Unix Domain Socket。", file=sys.stderr)
+        return 1
+
+    root = find_project_root(Path.cwd().resolve(), explicit_root)
+    sock_path = bridge_socket_path(root)
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(sock_path.parent, 0o700)
+    except OSError:
+        pass
+    try:
+        sock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        try:
+            os.chmod(sock_path, 0o600)
+        except OSError:
+            pass
+        srv.listen(8)
+        srv.settimeout(0.2)
+
+        stop_event = threading.Event()
+        resp_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def _stdin_reader() -> None:
+            try:
+                while not stop_event.is_set():
+                    line = sys.stdin.readline()
+                    if not line:
+                        break
+                    stripped = line.strip()
+                    if stripped:
+                        resp_queue.put(stripped)
+            except (OSError, ValueError):
+                pass
+            finally:
+                stop_event.set()
+                resp_queue.put(None)
+
+        reader = threading.Thread(target=_stdin_reader, daemon=True)
+        reader.start()
+
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "type": "bridge_ready",
+                    "socket": str(sock_path),
+                    "root": str(root),
+                    "version": VERSION,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            with conn:
+                conn.settimeout(5.0)
+                try:
+                    req_line = _recv_line_from_socket(conn)
+                except (OSError, ValueError):
+                    continue
+                if not req_line:
+                    continue
+
+                try:
+                    req_obj = json.loads(req_line)
+                    if not isinstance(req_obj, dict):
+                        raise ValueError("Request must be a JSON object")
+                except (json.JSONDecodeError, ValueError) as exc:
+                    err = json.dumps({"exit_code": 2, "stderr": f"Invalid bridge request: {exc}"})
+                    try:
+                        conn.sendall((err + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+                    continue
+
+                req_timeout = float(req_obj.get("timeout_sec", DEFAULT_TIMEOUT_SEC) or DEFAULT_TIMEOUT_SEC)
+                try:
+                    sys.stdout.write(json.dumps(req_obj, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                except OSError:
+                    stop_event.set()
+                    break
+
+                deadline = time.monotonic() + max(15.0, req_timeout + 20.0)
+                resp_line: Optional[str] = None
+                timed_out = False
+                while not stop_event.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        item = resp_queue.get(timeout=min(0.2, rem))
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    resp_line = item
+                    break
+
+                if resp_line is None:
+                    if timed_out:
+                        err = json.dumps(
+                            {
+                                "id": req_obj.get("id", ""),
+                                "exit_code": 124,
+                                "stdout": "",
+                                "stderr": _timeout_message(req_timeout),
+                            },
+                            ensure_ascii=False,
+                        )
+                        try:
+                            conn.sendall((err + "\n").encode("utf-8"))
+                        except OSError:
+                            pass
+                    break
+
+                try:
+                    conn.sendall((resp_line.rstrip("\r\n") + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -427,14 +685,16 @@ def main() -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     try:
-        ping, mcp, timeout, explicit_root, cmd_argv = parse_args(sys.argv[1:])
+        mode, timeout, explicit_root, cmd_argv = parse_args(sys.argv[1:])
     except ValueError as exc:
         print(f"[pc-run] 参数错误: {exc}", file=sys.stderr)
         return 2
 
-    if mcp:
+    if mode == "bridge":
+        return run_bridge_mode(explicit_root)
+    if mode == "mcp":
         return run_mcp_mode(explicit_root)
-    return run_cli_mode(ping, timeout, explicit_root, cmd_argv)
+    return run_cli_mode(mode == "ping", timeout, explicit_root, cmd_argv)
 
 
 if __name__ == "__main__":

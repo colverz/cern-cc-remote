@@ -6,6 +6,7 @@ import ast
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tarfile
@@ -23,7 +24,6 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from cern_claude import __version__, cli  # noqa: E402
-from cern_claude.cc_client import build_open_tmux_command  # noqa: E402
 from cern_claude.config import load_project_config, scaffold_project, switch_host  # noqa: E402
 from cern_claude.mutagen_mgr import (  # noqa: E402
     detect_platform_asset,
@@ -31,8 +31,9 @@ from cern_claude.mutagen_mgr import (  # noqa: E402
     install_mutagen,
     quote_remote_path,
 )
-from cern_claude.protocol import atomic_write_json, queue_paths, read_json_safely  # noqa: E402
-from cern_claude.runner import run_daemon  # noqa: E402
+from cern_claude.protocol import DEFAULT_ALLOWLIST, atomic_write_json, queue_paths, read_json_safely  # noqa: E402
+from cern_claude.remote import build_open_tmux_command, render_ssh_config_snippet  # noqa: E402
+from cern_claude.runner import execute_request_dict, run_daemon  # noqa: E402
 
 
 REMOTE_CLI_PATH = SRC_DIR / "cern_claude" / "remote_cli.py"
@@ -365,7 +366,7 @@ class TestNativeCcOpenCommand(unittest.TestCase):
 
         cmd = build_open_tmux_command(
             remote_dir="~/synced/proj",
-            session_name="claude-proj",
+            project_name="proj",
             continue_last=True,
         )
         self.assertIn("tmux has-session -t claude-proj", cmd)
@@ -374,15 +375,178 @@ class TestNativeCcOpenCommand(unittest.TestCase):
         self.assertIn("$HOME/.local/bin", cmd)
         self.assertIn("claude --continue", cmd)
 
-    def test_cli_open_extra_args_and_status_parser(self) -> None:
+        shell_cmd = build_open_tmux_command(
+            remote_dir="~/synced/proj",
+            project_name="proj",
+            launch_claude=False,
+        )
+        self.assertIn("tmux new -As claude-proj", shell_cmd)
+        self.assertNotIn("claude --continue", shell_cmd)
+
+    def test_v04_cli_parsers_and_ssh_config(self) -> None:
         parser = cli.build_parser()
-        ns_open = parser.parse_args(["open", "--host", "cern-ws", "--", "--model", "sonnet"])
+        ns_setup = parser.parse_args(["setup", "--host", "cern-ws", "--skip-mutagen"])
+        self.assertEqual(ns_setup.command, "setup")
+        self.assertEqual(ns_setup.host, "cern-ws")
+        self.assertTrue(ns_setup.register_mcp)
+
+        ns_open = parser.parse_args(["open", "--host", "cern-ws", "--shell", "--no-bridge", "--", "--model", "sonnet"])
         self.assertEqual(ns_open.host, "cern-ws")
+        self.assertTrue(ns_open.shell)
+        self.assertTrue(ns_open.no_bridge)
         self.assertEqual(ns_open.claude_args, ["--", "--model", "sonnet"])
 
-        ns_status = parser.parse_args(["status", "--host", "cern-ws"])
+        ns_status = parser.parse_args(["status", "--host", "cern-ws", "--deep"])
         self.assertEqual(ns_status.host, "cern-ws")
-        self.assertEqual(ns_status.command, "status")
+        self.assertTrue(ns_status.deep)
+
+        ns_switch = parser.parse_args(["switch", "cern-ws", "--deploy"])
+        self.assertEqual(ns_switch.host, "cern-ws")
+        self.assertTrue(ns_switch.deploy)
+
+        cern_snip = render_ssh_config_snippet("cern")
+        test_snip = render_ssh_config_snippet("test")
+        self.assertIn("lxtunnel.cern.ch", cern_snip)
+        self.assertIn("ProxyJump cern-bastion", cern_snip)
+        self.assertIn("Host test-ws", test_snip)
+
+    def test_remote_cli_version_matches_package(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(REMOTE_CLI_PATH), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), f"pc-run {__version__}")
+
+    def test_execute_request_dict_and_pre_exec_hook(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cern-hook-") as tmpdir:
+            root = Path(tmpdir).resolve()
+            hook_calls = []
+
+            ping_res = execute_request_dict(
+                req={"id": "p1", "type": "ping"},
+                root=root,
+                python_exe=sys.executable,
+                allowlist=set(DEFAULT_ALLOWLIST),
+                allow_all=False,
+                confirm=False,
+                max_timeout=30.0,
+                quiet=True,
+                pre_exec_hook=lambda: hook_calls.append("called"),
+            )
+            self.assertEqual(ping_res["exit_code"], 0)
+            self.assertEqual(hook_calls, [])
+
+            exec_res = execute_request_dict(
+                req={
+                    "id": "e1",
+                    "type": "exec",
+                    "argv": ["python", "-c", "print('HOOK_OK')"],
+                    "cwd": ".",
+                    "timeout_sec": 10.0,
+                },
+                root=root,
+                python_exe=sys.executable,
+                allowlist=set(DEFAULT_ALLOWLIST),
+                allow_all=False,
+                confirm=False,
+                max_timeout=30.0,
+                quiet=True,
+                pre_exec_hook=lambda: hook_calls.append("called"),
+            )
+            self.assertEqual(exec_res["exit_code"], 0)
+            self.assertIn("HOOK_OK", exec_res["stdout"])
+            self.assertEqual(hook_calls, ["called"])
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Platform does not support AF_UNIX sockets")
+    def test_unix_socket_bridge_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cbr-") as tmpdir:
+            base = Path(tmpdir).resolve()
+            root = base / "proj"
+            fake_home = base / "h"
+            root.mkdir()
+            fake_home.mkdir()
+            (root / ".cern-claude.json").write_text('{"host":"test-ws"}\n', encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "PYTHONIOENCODING": "utf-8",
+            }
+
+            bridge_proc = subprocess.Popen(
+                [sys.executable, str(REMOTE_CLI_PATH), "--bridge", "--root", str(root)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                env=env,
+            )
+            try:
+                assert bridge_proc.stdout is not None and bridge_proc.stdin is not None
+                ready_line = bridge_proc.stdout.readline()
+                self.assertTrue(ready_line, f"Bridge exited early: {bridge_proc.stderr.read() if bridge_proc.stderr else ''}")
+                ready_msg = json.loads(ready_line)
+                self.assertEqual(ready_msg.get("type"), "bridge_ready")
+                sock_path = Path(ready_msg["socket"])
+                self.assertTrue(sock_path.exists())
+
+                def _local_responder() -> None:
+                    while True:
+                        assert bridge_proc.stdout is not None and bridge_proc.stdin is not None
+                        ln = bridge_proc.stdout.readline()
+                        if not ln:
+                            break
+                        req = json.loads(ln)
+                        res = execute_request_dict(
+                            req=req,
+                            root=root,
+                            python_exe=sys.executable,
+                            allowlist=set(DEFAULT_ALLOWLIST),
+                            allow_all=False,
+                            confirm=False,
+                            max_timeout=20.0,
+                            quiet=True,
+                        )
+                        bridge_proc.stdin.write(json.dumps(res, ensure_ascii=False) + "\n")
+                        bridge_proc.stdin.flush()
+
+                t = threading.Thread(target=_local_responder, daemon=True)
+                t.start()
+
+                r_ping = subprocess.run(
+                    [sys.executable, str(REMOTE_CLI_PATH), "--root", str(root), "--ping"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=10,
+                    env=env,
+                )
+                self.assertEqual(r_ping.returncode, 0, r_ping.stderr)
+                self.assertIn("Transport=ssh-bridge", r_ping.stdout)
+
+                r_exec = subprocess.run(
+                    [sys.executable, str(REMOTE_CLI_PATH), "--root", str(root), "python", "-c", "print('BRIDGE_HI')"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=10,
+                    env=env,
+                )
+                self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+                self.assertIn("BRIDGE_HI", r_exec.stdout)
+            finally:
+                if bridge_proc.stdin:
+                    try:
+                        bridge_proc.stdin.close()
+                    except OSError:
+                        pass
+                bridge_proc.wait(timeout=5)
 
     def test_runner_tolerates_remote_clock_skew(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cern-skew-") as tmpdir:
